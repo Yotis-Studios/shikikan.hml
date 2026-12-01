@@ -519,10 +519,17 @@ export fn PacketHandler(connection_manager) {
                         if (g.game_data.add(part)) {
                             let save_data = SaveData(g.game_data.buf);
                             save_data.inflate(fn(data) {
-                                g.turn = data.turnNumber;
-                                g.cur_player = data.curPlayer;
-                                // The turn moved by a path other than end_turn: its clock restarts.
-                                if (g.actions_on) { g.restart_deadline(); }
+                                // A 1.15 match's turn is the action log's: only an applied `end` moves it,
+                                // here as on every client. A snapshot is a picture of the board at the
+                                // host's seq, and a host one step behind (an `end` waiting on a shot's
+                                // dice when a rejoin's `end` is sequenced) sent a turn the server had
+                                // already left -- rewinding g.turn, after which every intent was refused
+                                // as stale for the rest of the match. Nor does a join restart the clock.
+                                // Before the log (no actions_on) the snapshot still carries the turn.
+                                if (!g.actions_on) {
+                                    g.turn = data.turnNumber;
+                                    g.cur_player = data.curPlayer;
+                                }
                                 let pi = 0;
                                 while (pi < g.players.length) {
                                     let player = g.players[pi];
