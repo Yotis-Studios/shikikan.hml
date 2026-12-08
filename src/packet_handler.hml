@@ -20,6 +20,7 @@ fn chat_ok(connection, msg, now) {
     return connection.chat_n <= 10;
 }
 import { SaveData } from "./save_data.hml";
+import { as_int } from "./game.hml";
 import { ChunkedUpload } from "./chunked.hml";
 import { send_event } from "../lib/lobby.hml";
 import { randint, randf } from "@stdlib/random";
@@ -39,6 +40,10 @@ export fn PacketHandler(connection_manager) {
             let cm = self.connection_manager;
             let i = cm.get_id_from_connection(connection);
             let is_host = g.host == i;
+            // A public (Quick Play) match has no host: nobody there chose the other players, so
+            // nobody gets to kick, lock, rename, start or end it (src/platform.hml).
+            let pf = cm.platform;
+            if (pf != null && pf.public) { is_host = false; }
             let is_player = i != null && i < g.num_bases;
             let cur_player_idx = g.turn % g.turn_rotation();
             let half = integer(g.num_players / 2);
@@ -65,6 +70,37 @@ export fn PacketHandler(connection_manager) {
             let cur_player_is_cpu = cur_player.is_cpu();
             let valid_player_packet = (is_host || is_player) && (is_cur_turn || (is_host && cur_player_is_cpu));
 
+            // 1.15: in a match, in-turn state changes travel only as actions (game.hml, "THE 1.15
+            // ACTION LOG"). The old per-step packets are dropped, not relayed.
+            if (g.actions_on && g.game_started && g.is_retired(packet.net_id)) {
+                g.drop_retired(packet.net_id);
+                return;
+            }
+
+            if (packet.net_id == id.ACTION_INTENT) {
+                // The connection's slot is the origin; the packet only names the seat it acts
+                // for, and submit_intent decides whether that is the sender's to drive.
+                let client_seq = packet.get(0);
+                let reason = g.submit_intent(i, is_host, client_seq, packet.get(1), packet.get(2),
+                    packet.get(3), packet.get(4), packet.get(5));
+                if (reason != null) {
+                    let cs = as_int(client_seq);
+                    if (cs == null) { cs = -1; }
+                    let reject = Packet(id.ACTION_REJECT);
+                    reject.add(cs);
+                    reject.add(reason);
+                    connection.send(reject);
+                }
+                return;
+            }
+
+            if (packet.net_id == id.ACTION_LOG_REQUEST) {
+                // Seated connections only (players and spectators): one still at the password
+                // prompt has not been let into the lobby, so not into its match either.
+                if (i != null) { g.send_log(connection, packet.get(0)); }
+                return;
+            }
+
             if (packet.net_id == id.CLIENT_ACK) {
                 // A connection held at the password gate still ACKs, and its `i` is null --
                 // update_heartbeat(null) indexes the heartbeat array with it, which is
@@ -81,10 +117,16 @@ export fn PacketHandler(connection_manager) {
                 if (i != null) {
                     g.get_player(i).uid = uid;
                 } else {
-                    if (g.lobby_password == "") {
+                    if (g.lobby_password == "" && (pf == null || pf.may_seat(connection))) {
                         cm.add_connection(connection);
                     }
                 }
+
+            } else if (packet.net_id == id.GBE_AUTH) {
+                if (pf != null) { pf.authenticate(connection, packet.get(0), packet.get(1)); }
+
+            } else if (packet.net_id == id.GBE_REPORT) {
+                if (pf != null) { pf.report(connection, i, packet.get(0), packet.get(1)); }
 
             } else if (packet.net_id == id.CLIENT_READY) {
                 let ready_player = g.get_player(i);
@@ -98,6 +140,10 @@ export fn PacketHandler(connection_manager) {
             } else if (packet.net_id == id.MESSAGE) {
                 let message = packet.get(0);
                 if (!chat_ok(connection, message, time_ms())) { return; }
+                if (pf != null) {
+                    message = pf.chat(connection, i, message);
+                    if (message == null) { return; }
+                }
                 let msg_packet = Packet(id.MESSAGE);
                 msg_packet.add(message);
                 self.server.broadcast(msg_packet);
@@ -127,6 +173,8 @@ export fn PacketHandler(connection_manager) {
 
             } else if (packet.net_id == id.PLAYER_NAME) {
                 let name = packet.get(0);
+                // A verified player is called what their token says, not what their client says.
+                if (connection?.claims != null) { name = connection.claims.name; }
                 let player = g.get_player(i);
                 if (player != null) {
                     player.name = name;
@@ -143,6 +191,10 @@ export fn PacketHandler(connection_manager) {
                     player.hair_color = packet.get(2);
                     player.uniform_color = packet.get(3);
                     player.skin_color = packet.get(4);
+                    // 1.15. Absent (null) from a client with neither set: gn drops trailing
+                    // undefined values, and get() past the end is null.
+                    player.tip_color = packet.get(5);
+                    player.color_style = packet.get(6);
                     player.broadcast_custom();
                 }
 
@@ -299,6 +351,9 @@ export fn PacketHandler(connection_manager) {
                     if (g.all_players_ready()) {
                         let ready_packet = Packet(id.GAME_READY);
                         self.server.broadcast(ready_packet);
+                        // 1.15: the first turn's clock starts when everyone has loaded, not at
+                        // GAME_START -- only while nothing but `start` is in the log.
+                        if (g.actions_on && g.game_started && g.seq == 1) { g.restart_deadline(); }
                     }
                 }
 
@@ -464,8 +519,17 @@ export fn PacketHandler(connection_manager) {
                         if (g.game_data.add(part)) {
                             let save_data = SaveData(g.game_data.buf);
                             save_data.inflate(fn(data) {
-                                g.turn = data.turnNumber;
-                                g.cur_player = data.curPlayer;
+                                // A 1.15 match's turn is the action log's: only an applied `end` moves it,
+                                // here as on every client. A snapshot is a picture of the board at the
+                                // host's seq, and a host one step behind (an `end` waiting on a shot's
+                                // dice when a rejoin's `end` is sequenced) sent a turn the server had
+                                // already left -- rewinding g.turn, after which every intent was refused
+                                // as stale for the rest of the match. Nor does a join restart the clock.
+                                // Before the log (no actions_on) the snapshot still carries the turn.
+                                if (!g.actions_on) {
+                                    g.turn = data.turnNumber;
+                                    g.cur_player = data.curPlayer;
+                                }
                                 let pi = 0;
                                 while (pi < g.players.length) {
                                     let player = g.players[pi];
@@ -526,6 +590,10 @@ export fn PacketHandler(connection_manager) {
                 let team = packet.get(0);
                 let chat_msg = packet.get(1);
                 if (!chat_ok(connection, chat_msg, time_ms())) { return; }
+                if (pf != null) {
+                    chat_msg = pf.chat(connection, i, chat_msg);
+                    if (chat_msg == null) { return; }
+                }
                 let chat_packet = Packet(id.PLAYER_CHAT);
                 chat_packet.add(i);
                 chat_packet.add(team);
@@ -620,7 +688,12 @@ export fn PacketHandler(connection_manager) {
                     let epoch_seconds = time_ms() / 1000;
                     let sync_packet = Packet(id.PLAYER_SYNC);
                     sync_packet.add(epoch_seconds);
-                    sync_packet.add(epoch_seconds + g.game_timer);
+                    // 1.15: the server's own deadline, which is the one that ends the turn.
+                    if (g.actions_on && g.game_started && g.deadline_ms > 0) {
+                        sync_packet.add(g.deadline_ms / 1000);
+                    } else {
+                        sync_packet.add(epoch_seconds + g.game_timer);
+                    }
                     self.server.broadcast(sync_packet);
                 }
 

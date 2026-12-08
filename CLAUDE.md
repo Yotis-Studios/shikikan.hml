@@ -19,6 +19,8 @@ Two layers:
 
 - `src/start_server.hml` — the server as `start_server(opts)`; `server.hml` is
   `start_server({})`, Raifu Wars. `opts.realtime` adds a match (see README, "A real-time game")
+- `src/platform.hml` — Yotis Online on the session: verified players and pinned seats, public
+  (Quick Play) matches, chat moderation, reports, GameRouter's commands
 - `src/` — Raifu Wars game logic (first consumer of lib/)
   - Turn-based gameplay: roll, move, attack, end turn
   - Map loading: zlib decompression, sha1 hashing
@@ -58,7 +60,25 @@ Two layers:
 {"event":"gameSpeed","data":2}
 {"event":"gameLength","data":1}
 {"event":"spectators","data":true}
+{"event":"gameMode","data":2}
+{"event":"public","data":true}
+{"event":"humans","data":2}
+{"event":"bots","data":1}
+{"event":"joinable","data":true}
+{"event":"join","data":{"sub":"g:12","name":"Ace","slot":0}}
+{"event":"leave","data":{"sub":"g:12","slot":0}}
+{"event":"report","data":{"match":"...","reporter":"g:12","reported":"u:5","reason":"...","lines":[...]}}
+{"event":"result","data":{"game":"biplane-battle","match_ref":"<start>/<seed>/<n>","humans":2,"players":[{"slot":0,"sub":"g:12","human":true,"game_xp":250,"stats":{}}]}}
 ```
+
+`result` comes from a realtime game's optional `results(match)` hook when its match ends by its
+own rules (lib/realtime.hml, "RESULTS"); GameRouter forwards it to Yotis Online as YO XP. Hemlock
+reserves `match` and `ref`, hence `match_ref`.
+
+Commands on stdin (src/platform.hml): kick, mute, announce, close, reserve, jwks -- see README,
+"Yotis Online". `lib/identity.hml` verifies player tokens through libcrypto (Ed25519 is not in
+@stdlib/crypto). Tests that run the server in-process share nothing with it but channels
+(`test/harness.hml` says why: arrays shared across tasks segfaulted).
 
 ## Running
 
@@ -69,12 +89,17 @@ hemlock server.hml
 
 ## Before a release, and deploying one
 
-- **Compile it: `hemlockc server.hml -o /tmp/shikikan`.** Production runs the interpreter, but
-  the compiler is the only check that resolves every name: `hemlock check` and the interpreter
-  both let an undefined name through until the line runs. A `sleep` that was never imported
-  killed the start watchdog silently for weeks (`test/start_watchdog_test.hml`); hemlockc refused
-  the tree the whole time.
-- **Run every test**: `bash test/run_tests.sh`.
+- **Compile it: `hemlockc server.hml -o shikikan-server`.** Production runs this binary from yotis-ops
+  stage 9 on (November 2026; `HEMLOCK_BIN=./shikikan-server`, relative to the release, with the
+  source beside it so the interpreter is a fallback by router setting alone). A release is built
+  on a build box with its `hem_modules` and ships `shikikan-server` at its root. Before 2.14 the
+  compiler was also the only check that resolved every name -- a `sleep` that was never imported
+  killed the start watchdog silently for weeks (`test/start_watchdog_test.hml`).
+- **Run every test, both ways**: `bash test/run_tests.sh` and `bash test/run_tests.sh --compiled`.
+  The compiled run is the one that matches production. Two hemlockc bugs shaped the tests:
+  a top-level `fn join` in an entry file breaks the builtin `join()` in every other module
+  (hemlang/hemlock#677, hence `join_as`), and a `let x = null` stays typed null after
+  reassignment (#678, hence `slot = -1`).
 - **Deploy with GameRouter's `tools/game-release.sh`** (GameRouter README, "Deploying a game
   server"), packed with `hem_modules` on a build box. It installs the release beside the current
   one and switches the router's `GAME_SERVER_DIR` link: running matches keep their release, the
@@ -106,6 +131,17 @@ parse. Both ends read a number and dispatch on it, so one end just performs the 
 `RaifuWars/docs/protocol/PROTOCOL.md` in the client repo documents the whole protocol -- the three
 packet shapes, what 1.14 added and why, host migration, the client's packet queue lock, and notes
 for a redesign. It is the shared reference; neither repo owns the protocol alone.
+
+## 1.15: the action log (ACTION_INTENT 190 .. ACTION_LOG_END 194), v0.5.0
+
+The server sequences one ordered log of actions per match (README, "Raifu Wars 1.15"; the contract
+is RaifuWars `docs/dev/CONCURRENCY.md`). It validates each intent's turn, seat and ownership,
+stamps `seq` and a `seed`, keeps it, and broadcasts the ACTION to everyone INCLUDING the sender. It
+owns the turn timer (`check_deadline` on a `Server.every(100)` ticker, never a spawned task) and
+appends its own `start` and `end` actions. The old per-step packets (`RETIRED` in game.hml) are
+dropped during a match. `game.end_turn()` is the only place the turn advances and restarts the
+deadline; keep it that way. Never call `end_turn()` alone in a match: go through `server_end(why)`
+or an accepted `end` intent, or the clients never hear the turn changed.
 
 ## 1.14: GAME_NUM_PLAYERS (115)
 
