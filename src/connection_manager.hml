@@ -435,7 +435,15 @@ export fn ConnectionManager(server, game) {
                 disconnect_packet.add(conn_id);
                 self.server.broadcast(disconnect_packet);
                 self.game.destroy_player_connection(conn_id);
-                if (end_on_drop && g.game_started && g.turn == turn_before) {
+                // ...and the case that rule left open: the host leaves during the turn of the
+                // CPU seated just before it. The migration ends the CPU's turn, the turn that
+                // opens is the leaver's own, and nobody is left to end it -- the seat is not a
+                // CPU's turn the new host was handed, and the client leaves a dropped seat's
+                // turn to the server. The match stood still (found by RaifuWars' net_kill_host,
+                // 2026-12-08). So ask again AFTER the migration: if the turn moved onto a seat
+                // the leaver drives, that turn ends too.
+                let drives_now = g.actions_on && g.game_started && g.drives_seat(conn_id, g.current_seat());
+                if (drives_now && (!end_on_drop || g.turn == turn_before)) {
                     g.server_end("disconnect");
                 }
             } else {

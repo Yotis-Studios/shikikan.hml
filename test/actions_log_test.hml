@@ -127,6 +127,23 @@ describe("the server's own ends", fn() {
         expect(m.server.count_broadcasts(id.PLAYER_ENDTURN)).to_equal(0);
     });
 
+    test("the host leaving during the CPU turn before its own: the CPU's turn ends, then the host's", fn() {
+        let m = started([0, 1], 30);
+        let g = m.game;
+        end_now(m, 0);
+        end_now(m, 1);
+        end_now(m, 0);                            // the host ends seat 2's (a CPU's) turn
+        expect(g.current_seat()).to_equal(3);
+        expect(g.get_player(3).is_cpu()).to_be_true();
+        m.cm.remove_connection(m.conns[0]);       // ...and leaves during seat 3's
+        expect(g.host).to_equal(1);
+        expect(ends_why(m, "host_migration")).to_equal(1);
+        expect(ends_why(m, "disconnect")).to_equal(1);
+        expect(last_action(m).seat).to_equal(0);
+        expect(g.turn).to_equal(5);
+        expect(g.current_seat()).to_equal(1);
+    });
+
     test("the current seat's player leaving ends the turn once, as disconnect; anyone else, not at all", fn() {
         let m = started([0, 1, 2], 30);
         let g = m.game;
