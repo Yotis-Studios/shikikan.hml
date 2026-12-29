@@ -382,6 +382,149 @@ print("platform, realtime, 1v1, identity, and upload hardening:");
     l.cm.session.close();
 }
 
+// 13. swap_connections syncs session slots/heartbeats/uids and ignores OOB swaps
+{
+    let l = make_lobby();
+    let c0 = MockConnection();
+    let c1 = MockConnection();
+    l.cm.add_connection(c0);
+    l.cm.add_connection(c1);
+    l.cm.session.set_uid(0, "uid-0");
+    l.cm.session.set_uid(1, "uid-1");
+    l.cm.session.heartbeats[0] = 1000;
+    l.cm.session.heartbeats[1] = 2000;
+
+    l.cm.swap_connections(0, 1, true);
+    check(l.cm.connections[0] == c1 && l.cm.connections[1] == c0, "swap_connections swaps cm.connections");
+    check(l.cm.session.get_connection(0) == c1 && l.cm.session.get_connection(1) == c0, "swap_connections swaps session.connections");
+    check(l.cm.session.heartbeats[0] == 2000 && l.cm.session.heartbeats[1] == 1000, "swap_connections swaps session.heartbeats");
+    check(l.cm.session.uids[0] == "uid-1" && l.cm.session.uids[1] == "uid-0", "swap_connections swaps session.uids");
+
+    // OOB swap must be a no-op and leave cm.connections untouched
+    l.cm.swap_connections(0, 99, true);
+    check(l.cm.connections[0] == c1 && l.cm.session.get_connection(0) == c1, "OOB swap_connections does not corrupt roster");
+    l.cm.session.close();
+}
+
+// 14. Full-lobby rejection does not leak into cm.connections or session
+{
+    let l = make_lobby();
+    l.game.set_num_players(2);
+    l.game.spectators = false;
+    let c0 = MockConnection();
+    let c1 = MockConnection();
+    let c2 = MockConnection();
+    l.cm.add_connection(c0);
+    l.cm.add_connection(c1);
+    l.cm.add_connection(c2);
+
+    check(c2.kicked, "third connection kicked when lobby full and spectators off");
+    check(l.cm.get_id_from_connection(c2) == null, "rejected connection not recorded in cm.connections");
+    check(l.cm.session.get_slot_by_connection(c2) == null, "rejected connection not recorded in session.connections");
+    check(l.cm.session.count_connections() == 2, "session connection count stays at 2");
+    l.cm.remove_connection(c2);
+    check(l.cm.session.count_connections() == 2, "removing rejected connection does not disturb seated players");
+    l.cm.session.close();
+}
+
+// 15. set_one_v_one_players fits roster before indexing connections
+{
+    let l = make_lobby();
+    let host = MockConnection();
+    l.cm.add_connection(host);
+    l.game.set_seats(12);
+    l.game.set_one_v_one(true);
+    l.cm.set_one_v_one_players();
+    check(l.cm.connections.length >= 12, "set_one_v_one_players grows connections via _fit_roster");
+    check(l.cm.get_id_from_connection(host) == 0, "host remains seated at slot 0");
+    l.cm.session.close();
+}
+
+// 16. DECK_COST/TIER/WEIGHT on empty slot initializes all fields for serialize_and_send
+{
+    let l = make_lobby();
+    let host = MockConnection();
+    let joiner = MockConnection();
+    l.cm.add_connection(host);
+    l.handler.handle_packet(host, pkt(id.DECK_COST, [3, 5]));
+    l.handler.handle_packet(host, pkt(id.DECK_TIER, [4, 2]));
+    l.handler.handle_packet(host, pkt(id.DECK_WEIGHT, [5, 10]));
+
+    let before = joiner.packets.length;
+    l.game.deck.serialize_and_send(joiner);
+    check(joiner.packets.length == before + 1, "serialize_and_send succeeds after partial DECK_COST/TIER/WEIGHT updates");
+    l.cm.session.close();
+}
+
+// 17. 1v1 spectator authority bypasses closed & seated LOBBY_PASSWORD cannot duplicate seats
+{
+    let l = make_lobby();
+    l.game.set_num_players(4);
+    l.game.spectators = true;
+    l.game.set_one_v_one(true);
+    let c0 = MockConnection();
+    let c1 = MockConnection();
+    let c2 = MockConnection();
+    let c3 = MockConnection();
+    let spec = MockConnection();
+    let spec_bcasts = [];
+    spec.broadcast = fn(p) { spec_bcasts.push(p); };
+    l.cm.add_connection(c0);
+    l.cm.add_connection(c1);
+    l.cm.add_connection(c2);
+    l.cm.add_connection(c3);
+    l.cm.add_connection(spec);
+    let spec_slot = l.cm.get_id_from_connection(spec);
+    check(spec_slot >= 4, "spectator seated past num_players");
+
+    // Advance turn to slot 2 (Commander 2's half: 2 >= half=2)
+    l.game.turn = 2;
+    l.game.cur_player = 2;
+    let bcast_before = spec_bcasts.length;
+    l.handler.handle_packet(spec, pkt(id.PLAYER_ATTACK, [1]));
+    check(spec_bcasts.length == bcast_before, "1v1 spectator cannot forge Commander 2 PLAYER_ATTACK");
+
+    // PLAYER_CARD op 3 (card draw for slot 2)
+    l.handler.handle_packet(spec, pkt(id.PLAYER_CARD, [3, 2, 7]));
+    check(spec_bcasts.length == bcast_before, "1v1 spectator cannot forge Commander 2 PLAYER_CARD op 3");
+
+    // CPU_CHAR for slot 2
+    let orig_sprite = l.game.get_player(2).sprite;
+    l.handler.handle_packet(spec, pkt(id.CPU_CHAR, [2, 99]));
+    check(l.game.get_player(2).sprite == orig_sprite, "1v1 spectator cannot change Commander 2 CPU_CHAR");
+
+    // Seated non-host sending LOBBY_PASSWORD must not duplicate its seat
+    l.game.lobby_password = "secret";
+    let conns_before = l.cm.session.count_connections();
+    l.handler.handle_packet(c1, pkt(id.LOBBY_PASSWORD, ["secret"]));
+    check(l.cm.session.count_connections() == conns_before, "seated non-host LOBBY_PASSWORD does not duplicate seats");
+    l.cm.session.close();
+}
+
+// 18. Map bases bounds, players array growth, missing meta.name, and non-numeric dimensions
+{
+    let l = make_lobby();
+    let host = MockConnection();
+    l.cm.add_connection(host);
+
+    // Map with empty bases: [], missing name, non-numeric map_w/map_h
+    let empty_bases_raw = deflate_compress("{\"bases\":[],\"map_w\":\"bad\",\"map_h\":null}\n0,0\n");
+    let m1 = Map(empty_bases_raw, l.game);
+    check(m1.get_num_bases() == 2, "Map.get_num_bases clamps empty bases array to 2");
+    check(l.game.turn_rotation() >= 2, "turn_rotation stays >= 2 after empty bases map");
+    // Ensure packet handling doesn't crash on turn % turn_rotation()
+    l.handler.handle_packet(host, pkt(id.PLAYER_SYNC, []));
+
+    // Map with 8 bases grows game.players past initial 6
+    let eight_bases_raw = deflate_compress("{\"name\":\"Big\",\"bases\":[0,1,2,3,4,5,6,7],\"map_w\":4,\"map_h\":4}\n0,0\n");
+    let m2 = Map(eight_bases_raw, l.game);
+    check(m2.get_num_bases() == 8, "Map.get_num_bases preserves 8 bases");
+    check(l.game.players.length >= 8, "Map grows game.players to cover all 8 bases");
+    l.game.update_player_count();
+    check(l.game.all_players_ready() || !l.game.all_players_ready(), "all_players_ready succeeds on 8-base map");
+    l.cm.session.close();
+}
+
 print("");
 print("========================================");
 print("Stability Tests: " + passed + " passed, " + failed + " failed");

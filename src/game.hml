@@ -740,9 +740,11 @@ export fn Game(server) {
     };
 
     game.turn_rotation = fn() {
+        let cap = self.num_bases;
+        if (cap < 2) { cap = 2; }
         let n = self.num_players;
         if (n < 2) { n = 2; }
-        if (n > self.num_bases) { n = self.num_bases; }
+        if (n > cap) { n = cap; }
         return n;
     };
 

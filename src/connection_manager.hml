@@ -174,24 +174,25 @@ export fn ConnectionManager(server, game) {
                 }
             }
 
+            // Add to player slots. The seat boundary is the ROSTER (turn_rotation), not the
+            // map: a four-base lobby resized to two seats two players, and a third arrival
+            // spectates rather than occupying a chair no turn will ever reach. (Resizing
+            // BELOW already-seated connections is not handled here or anywhere -- the lobby
+            // UI does not offer it; noted rather than solved.)
+            // Check capacity BEFORE recording the connection in self.connections / session so
+            // a refused connection never leaks into the roster or triggers a spurious disconnect.
+            if (conn_id >= g.turn_rotation() && !g.spectators) {
+                self.session.kick(connection, "Game is full!");
+                return;
+            }
+
             // Grow connections array if needed
             while (self.connections.length <= conn_id) {
                 self.connections.push(null);
             }
             self.connections[conn_id] = connection;
             self.session.set_connection(conn_id, connection);
-
-            // Add to player slots. The seat boundary is the ROSTER (turn_rotation), not the
-            // map: a four-base lobby resized to two seats two players, and a third arrival
-            // spectates rather than occupying a chair no turn will ever reach. (Resizing
-            // BELOW already-seated connections is not handled here or anywhere -- the lobby
-            // UI does not offer it; noted rather than solved.)
-            if (conn_id < g.turn_rotation() || g.spectators) {
-                g.init_player_connection(conn_id, connection);
-            } else {
-                self.session.kick(connection, "Game is full!");
-                return;
-            }
+            g.init_player_connection(conn_id, connection);
 
             // Broadcast new connection
             let connect_packet = Packet(id.CLIENT_CONNECT);
@@ -456,7 +457,8 @@ export fn ConnectionManager(server, game) {
         swap_connections: fn(i, j, broadcast) {
             let si = as_int(i);
             let sj = as_int(j);
-            if (si == null || sj == null || si < 0 || sj < 0) { return; }
+            if (si == null || sj == null || si < 0 || sj < 0 || si == sj) { return; }
+            if (self.game.get_player(si) == null || self.game.get_player(sj) == null) { return; }
             while (self.connections.length <= si || self.connections.length <= sj) {
                 self.connections.push(null);
             }
@@ -469,6 +471,7 @@ export fn ConnectionManager(server, game) {
             let temp = self.connections[si];
             self.connections[si] = self.connections[sj];
             self.connections[sj] = temp;
+            self.session.swap_slots(si, sj);
             self.game.swap_players(si, sj);
 
             let pl_packet = Packet(id.PLAYER_LIST);
@@ -523,6 +526,7 @@ export fn ConnectionManager(server, game) {
 
         set_one_v_one_players: fn() {
             let g = self.game;
+            self._fit_roster();
 
             // integer(), AND THIS IS THE FUNCTION THAT PROVED WHY.
             //
