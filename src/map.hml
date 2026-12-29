@@ -227,7 +227,10 @@ export fn Map(compressed_data, game) {
     map.get_num_bases = fn() {
         let bases = self.meta?.bases;
         if (typeof(bases) == "array") {
-            return bases.length;
+            let n = bases.length;
+            if (n < 2) { return 2; }
+            if (n > 32) { return 32; }
+            return n;
         }
         return 4;
     };
@@ -247,8 +250,12 @@ export fn Map(compressed_data, game) {
     // a few hundred cells and a lobby lives for a whole match. Below the methods, per the rule
     // stated above.
     map.spawnable = map.build_spawnable(decompressed.slice(newline_idx + 1, decompressed.length));
-    let log_w = map.meta?.map_w ?? 0;
-    let log_h = map.meta?.map_h ?? 0;
+    let raw_w = map.meta?.map_w;
+    let raw_h = map.meta?.map_h;
+    let tw = typeof(raw_w);
+    let th = typeof(raw_h);
+    let log_w = (tw == "i32" || tw == "i64" || tw == "f64" || tw == "f32") ? raw_w : 0;
+    let log_h = (th == "i32" || th == "i64" || th == "f64" || th == "f32") ? raw_h : 0;
     print("Map " + (map.meta?.name ?? "(unnamed)") + ": " + map.spawnable.authored.length + " authored and "
         + map.spawnable.clear.length + " clear tiles of "
         + (log_w * log_h) + " can take a coin");
@@ -271,6 +278,15 @@ export fn Map(compressed_data, game) {
     // four-base one seated four. 1v1 stays exempt: it fixes the roster itself.
     let num_bases = map.get_num_bases();
     game.num_bases = num_bases;
+    // Grow game.players to cover every base so update_player_count() / all_players_ready()
+    // / start_game() never index past the initial 6-slot players array on larger maps.
+    let pi = 0;
+    while (pi < num_bases) {
+        if (pi >= game.players.length || game.players[pi] == null) {
+            game.init_new_player(pi);
+        }
+        pi = pi + 1;
+    }
     // A start pressed for the PREVIOUS map must not fire when this one's acks complete,
     // and its start watchdog timer must be cancelled so it cannot fire on the new map.
     game.cancel_pending_start();
@@ -294,7 +310,7 @@ export fn Map(compressed_data, game) {
 
     // GameRouter lists lobbies by these.
     send_event("mapHash", map.hash);
-    send_event("mapName", map.meta.name);
+    send_event("mapName", map.meta?.name ?? "");
 
     return map;
 }

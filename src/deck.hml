@@ -65,19 +65,19 @@ export fn Deck() {
                 let cardi = deck_int(packet.get(0));
                 if (cardi == null || cardi < 0 || cardi >= MAX_CARD_VALUES) { return; }
                 while (self.values.length <= cardi) { self.values.push(null); }
-                if (self.values[cardi] == null) { self.values[cardi] = {}; }
+                if (self.values[cardi] == null) { self.values[cardi] = { weight: null, tier: null, cost: null }; }
                 self.values[cardi].cost = packet.get(1);
             } else if (packet.net_id == id.DECK_TIER) {
                 let cardi = deck_int(packet.get(0));
                 if (cardi == null || cardi < 0 || cardi >= MAX_CARD_VALUES) { return; }
                 while (self.values.length <= cardi) { self.values.push(null); }
-                if (self.values[cardi] == null) { self.values[cardi] = {}; }
+                if (self.values[cardi] == null) { self.values[cardi] = { weight: null, tier: null, cost: null }; }
                 self.values[cardi].tier = packet.get(1);
             } else if (packet.net_id == id.DECK_WEIGHT) {
                 let cardi = deck_int(packet.get(0));
                 if (cardi == null || cardi < 0 || cardi >= MAX_CARD_VALUES) { return; }
                 while (self.values.length <= cardi) { self.values.push(null); }
-                if (self.values[cardi] == null) { self.values[cardi] = {}; }
+                if (self.values[cardi] == null) { self.values[cardi] = { weight: null, tier: null, cost: null }; }
                 self.values[cardi].weight = packet.get(1);
             }
             connection.broadcast(packet);
@@ -90,9 +90,9 @@ export fn Deck() {
                 let v = self.values[i];
                 if (v != null) {
                     packet.add(i);
-                    packet.add(v.weight);
-                    packet.add(v.tier);
-                    packet.add(v.cost);
+                    packet.add(v?.weight);
+                    packet.add(v?.tier);
+                    packet.add(v?.cost);
                 }
                 i = i + 1;
             }

@@ -63,11 +63,11 @@ export fn PacketHandler(connection_manager) {
             //
             // Found by RW_NET_REJOIN on its first squads run. The same stage passes in FFA,
             // which is the whole reason it took a dedicated scenario to see.
-            let is_onevone_team = is_onevone && i != null
+            let is_onevone_team = is_onevone && i != null && i >= 0 && i < g.num_players
                 && ((i < half && cur_player_idx < half) || (i >= half && cur_player_idx >= half));
             let is_cur_turn = cur_player_idx == i || is_onevone_team;
             let cur_player = g.get_player(cur_player_idx);
-            let cur_player_is_cpu = cur_player.is_cpu();
+            let cur_player_is_cpu = cur_player != null && cur_player.is_cpu();
             let valid_player_packet = (is_host || is_player) && (is_cur_turn || (is_host && cur_player_is_cpu));
 
             // 1.15: in a match, in-turn state changes travel only as actions (game.hml, "THE 1.15
@@ -397,7 +397,8 @@ export fn PacketHandler(connection_manager) {
                     // 2 and the peer holding nothing, on a board that agreed about everything
                     // else. Same side is exactly what clientDrivesPlayer allows on the client,
                     // so the two ends now draw the same line.
-                    let same_side = is_onevone && i != null
+                    let same_side = is_onevone && i != null && i >= 0 && i < g.num_players
+                        && draw_slot >= 0 && draw_slot < g.num_players
                         && ((draw_slot < half && i < half) || (draw_slot >= half && i >= half));
                     if (drawee != null
                         && (draw_slot == i || same_side || (is_host && drawee.is_cpu()))) {
@@ -678,6 +679,8 @@ export fn PacketHandler(connection_manager) {
                         send_event("locked", locked);
                     }
                 } else {
+                    // Already-seated connections cannot re-submit LOBBY_PASSWORD to duplicate seats.
+                    if (i != null) { return; }
                     // BRUTE-FORCE FLOOR. Each wrong guess was kicked and reconnecting is
                     // free, so retries were unlimited. Five failures arm a 30-second lockout
                     // in which every guess -- right or wrong -- is refused; the window is
@@ -744,7 +747,8 @@ export fn PacketHandler(connection_manager) {
                 if (cpu_char_j == null) { return; }
                 // Under 1v1 a lead may set characters for its OWN half only; is_host covers
                 // everything else. The old gate let either lead redress the opposing team.
-                let onevone_own_half = is_onevone && i != null
+                let onevone_own_half = is_onevone && i != null && i >= 0 && i < g.num_players
+                    && cpu_char_j >= 0 && cpu_char_j < g.num_players
                     && ((i < half && cpu_char_j < half) || (i >= half && cpu_char_j >= half));
                 if (is_host || onevone_own_half) {
                     let j = cpu_char_j;

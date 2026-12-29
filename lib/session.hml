@@ -97,6 +97,22 @@ export fn Session(server, kick_packet_id) {
             self.uids[slot] = uid;
         },
 
+        swap_slots: fn(si, sj) {
+            if (si == null || sj == null || si < 0 || sj < 0 || si == sj) { return; }
+            let max_slot = si;
+            if (sj > max_slot) { max_slot = sj; }
+            self._grow_to(max_slot);
+            let tmp_c = self.connections[si];
+            self.connections[si] = self.connections[sj];
+            self.connections[sj] = tmp_c;
+            let tmp_h = self.heartbeats[si];
+            self.heartbeats[si] = self.heartbeats[sj];
+            self.heartbeats[sj] = tmp_h;
+            let tmp_u = self.uids[si];
+            self.uids[si] = self.uids[sj];
+            self.uids[sj] = tmp_u;
+        },
+
         kick: fn(connection, message) {
             let packet = Packet(self.kick_packet_id);
             packet.add(message);
