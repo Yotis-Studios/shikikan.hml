@@ -30,6 +30,7 @@ extern fn EVP_DigestVerify(ctx: ptr, sig: ptr, siglen: u64, data: ptr, datalen: 
 let EVP_PKEY_ED25519 = 1087;
 let ISSUER = "yotisonline";
 let B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+let MAX_TOKEN_LEN = 4096;
 
 // base64url (no padding) to an array of byte values, or null if it is not base64url.
 export fn b64url_bytes(s) {
@@ -79,15 +80,21 @@ export fn ed25519_verify(public_key, data, sig) {
         return false;
     }
     let ok = false;
-    if (EVP_DigestVerifyInit(ctx, null, null, null, pkey) == 1) {
-        let sig_p = to_ptr(sig);
-        let data_p = to_ptr(data);
-        ok = EVP_DigestVerify(ctx, sig_p, 64, data_p, data.length) == 1;
-        free(sig_p);
-        free(data_p);
+    try {
+        if (EVP_DigestVerifyInit(ctx, null, null, null, pkey) == 1) {
+            let sig_p = to_ptr(sig);
+            let data_p = to_ptr(data);
+            try {
+                ok = EVP_DigestVerify(ctx, sig_p, 64, data_p, data.length) == 1;
+            } finally {
+                free(sig_p);
+                free(data_p);
+            }
+        }
+    } finally {
+        EVP_MD_CTX_free(ctx);
+        EVP_PKEY_free(pkey);
     }
-    EVP_MD_CTX_free(ctx);
-    EVP_PKEY_free(pkey);
     return ok;
 }
 
@@ -100,7 +107,8 @@ fn json_of(part) {
 // The token's claims if `jwks` signed it, it is from Yotis Online and it has not expired;
 // otherwise null. `now_s` is seconds since the epoch.
 export fn verify_player_token(token, jwks, now_s) {
-    if (typeof(token) != "string" || jwks == null || jwks?.keys == null) { return null; }
+    if (typeof(token) != "string" || token.length == 0 || token.length > MAX_TOKEN_LEN) { return null; }
+    if (jwks == null || typeof(jwks?.keys) != "array") { return null; }
     try {
         let parts = token.split(".");
         if (parts.length != 3) { return null; }
@@ -132,7 +140,7 @@ export fn verify_player_token(token, jwks, now_s) {
 // "scope@game" in one game.
 export fn restricted(claims, scope, game_id) {
     let list = claims?.restrict;
-    if (list == null) { return false; }
+    if (typeof(list) != "array") { return false; }
     let i = 0;
     while (i < list.length) {
         let r = list[i];

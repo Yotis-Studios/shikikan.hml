@@ -149,10 +149,12 @@ export fn Game(server) {
     };
 
     game.swap_players = fn(i, j) {
-        let temp = self.players[i];
-        self.players[i] = self.players[j];
+        let pi = self.get_player(i);
+        let pj = self.get_player(j);
+        if (pi == null || pj == null) { return; }
+        self.players[i] = pj;
         self.players[i].client_num = i;
-        self.players[j] = temp;
+        self.players[j] = pi;
         self.players[j].client_num = j;
 
         if (self.host == i) {
@@ -165,13 +167,16 @@ export fn Game(server) {
     };
 
     game.switch_host = fn(j) {
-        self.get_player(j).ready = true;
+        let next_host = self.get_player(j);
+        if (next_host == null) { return; }
+        next_host.ready = true;
         self.host = j;
         let packet = Packet(id.PLAYER_HOST);
         packet.add(self.host);
         self.server.broadcast(packet);
 
-        if (self.get_player(self.cur_player).is_cpu()) {
+        let cur = self.get_player(self.cur_player);
+        if (cur != null && cur.is_cpu()) {
             // The old host was driving this CPU turn and its half-finished turn went with it:
             // the turn ends. 1.15 says so as an action in the log, and only in a match.
             if (self.actions_on) {
@@ -320,7 +325,9 @@ export fn Game(server) {
         let player = self.get_player(i);
         if (player != null) {
             self.reset_player(i);
-            if (self.onevone) {
+            // Only reset the departing commander's side when i is actually a roster seat;
+            // a spectator (i >= num_players) disconnecting must not wipe the upper side.
+            if (self.onevone && i >= 0 && i < self.num_players) {
                 // THE LAST CONNECTION DISCONNECTING USED TO THROW RIGHT HERE.
                 //
                 // `players` is a fixed six-slot array grown only by init_new_player, and
@@ -403,12 +410,11 @@ export fn Game(server) {
             // a person presses start, but every few runs of a scripted session that starts the
             // moment everyone is seated (test/realtime_test.hml found it). Anything that is not
             // a valid index is no pick, and gets a free colour below.
-            let pick = player.color;
-            let is_pick = typeof(pick) != "null" && typeof(pick) != "string" && typeof(pick) != "bool"
-                && pick >= 0 && pick < COLORS.length && pick == integer(pick);
+            let pick = as_int(player.color);
+            let is_pick = pick != null && pick >= 0 && pick < COLORS.length;
             if (player.connection != null && is_pick && chosen["" + pick] == null) {
-                chosen["" + player.color] = true;
-                player.color = COLORS[player.color];
+                chosen["" + pick] = true;
+                player.color = COLORS[pick];
             } else {
                 player.color = null;
             }
@@ -443,12 +449,16 @@ export fn Game(server) {
         }
     };
 
-    game.start_game = fn() {
+    game.cancel_pending_start = fn() {
         if (self.start_watchdog_timer != null && self.server != null) {
             self.server.cancel(self.start_watchdog_timer);
             self.start_watchdog_timer = null;
         }
         self.pending_start = false;
+    };
+
+    game.start_game = fn() {
+        self.cancel_pending_start();
         if (self.game_started) { return; }
         self.game_started = true;
         send_event("isStarted", 1);
@@ -561,14 +571,17 @@ export fn Game(server) {
     };
 
     game.decode_map = fn() {
-        // .buf, not the accumulator: Map() and everything downstream of it want the bytes.
-        self.map = Map(self.map_data.buf, self);
-        // BOTH, and map_bytes is the one that is easy to forget. `map_data == null` is what
-        // says "the next MAP_UPLOAD packet is a length, not a chunk", so leaving map_bytes at
-        // the old map's size is harmless today and would be a silent truncation the moment
-        // anything read it. A host CAN change map: they back out of the lobby and pick again.
+        if (self.map_data == null) { return; }
+        // Grab the completed bytes and clear upload state BEFORE decoding so a corrupt
+        // upload cannot leave map_data wedged non-null and block future MAP_UPLOADs.
+        let raw = self.map_data.buf;
         self.map_data = null;
         self.map_bytes = 0;
+        try {
+            self.map = Map(raw, self);
+        } catch (e) {
+            print("Failed to decode map data: " + e);
+        }
     };
 
     game.update_player_count = fn() {
@@ -769,8 +782,11 @@ export fn Game(server) {
     game.timer_s = fn() {
         let t = self.game_timer;
         let ty = typeof(t);
-        if (ty == "null" || ty == "string" || ty == "bool" || ty == "object" || ty == "array") { return -1; }
-        if (t <= 0) { return -1; }
+        let is_num = ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64"
+            || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64"
+            || ty == "f32" || ty == "f64";
+        if (!is_num) { return -1; }
+        if (t != t || !(t > 0) || t > 86400) { return -1; }
         return t;
     };
 

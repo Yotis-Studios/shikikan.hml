@@ -48,10 +48,11 @@ export fn Player(game, client_num, connection, server, name, sprite, symbol, col
 
         is_cpu: fn() {
             let conn_is_null = self.connection == null;
-            if (self.game.onevone) {
+            if (self.game.onevone && self.client_num > 0 && self.client_num < self.game.num_players) {
                 let half = integer(self.game.num_players / 2);
-                if (self.client_num != 0 && self.client_num != half) {
-                    return self.game.get_player(self.client_num - 1).is_cpu();
+                if (self.client_num != half) {
+                    let prev = self.game.get_player(self.client_num - 1);
+                    if (prev != null) { return prev.is_cpu(); }
                 }
             }
             return conn_is_null;
