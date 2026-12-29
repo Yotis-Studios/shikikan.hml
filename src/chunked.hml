@@ -25,12 +25,21 @@
 // quietly substituting some other number hides that at the one moment it is worth knowing.
 // Returns null, which the caller must check.
 export fn ChunkedUpload(total) {
-    if (total == null) { return null; }
-    if (total <= 0) { return null; }
+    let t = typeof(total);
+    let size = 0;
+    if (t == "i8" || t == "i16" || t == "i32" || t == "i64"
+        || t == "u8" || t == "u16" || t == "u32" || t == "u64") {
+        size = integer(total);
+    } else if (t == "f32" || t == "f64") {
+        if (total == total && total >= 1.0 && total <= 2147483647.0 && integer(total) == total) {
+            size = integer(total);
+        }
+    }
+    if (size <= 0) { return null; }
 
     return {
-        buf: buffer(total),
-        total: total,
+        buf: buffer(size),
+        total: size,
         filled: 0,
 
         // Copy one chunk in. Returns true once the whole transfer has arrived.
@@ -43,7 +52,7 @@ export fn ChunkedUpload(total) {
         // Maps are a few KB and this runs once per lobby, so the loop is not worth replacing with
         // something cleverer that would need its own paragraph.
         add: fn(part) {
-            if (part == null) { return false; }
+            if (typeof(part) != "buffer") { return false; }
             let n = part.length;
             if (self.filled + n > self.total) {
                 // Truncate rather than write past the end. A short transfer is recoverable — it

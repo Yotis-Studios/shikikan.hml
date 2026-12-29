@@ -52,9 +52,18 @@ fn parse_object(s) {
 
 export fn as_int(v) {
     let t = typeof(v);
-    if (t == "null" || t == "string" || t == "bool" || t == "object" || t == "array") { return null; }
-    if (integer(v) != v) { return null; }
-    return integer(v);
+    if (t == "i8" || t == "i16" || t == "i32" || t == "i64"
+        || t == "u8" || t == "u16" || t == "u32" || t == "u64") {
+        return integer(v);
+    }
+    if (t == "f32" || t == "f64") {
+        if (v != v) { return null; }
+        if (v < -2147483648.0 || v > 2147483647.0) { return null; }
+        let n = integer(v);
+        if (n != v) { return null; }
+        return n;
+    }
+    return null;
 }
 
 export fn Game(server) {
@@ -107,6 +116,7 @@ export fn Game(server) {
         pending_start: false,
         // How long that watchdog waits, in seconds. A field so a test can shorten it.
         start_watchdog_s: 20.0,
+        start_watchdog_timer: null,
         deck: Deck(),
         spectators: true,
         last_coin: 0,
@@ -133,8 +143,9 @@ export fn Game(server) {
     };
 
     game.get_player = fn(i) {
-        if (i == null || i < 0 || i >= self.players.length) { return null; }
-        return self.players[i];
+        let idx = as_int(i);
+        if (idx == null || idx < 0 || idx >= self.players.length) { return null; }
+        return self.players[idx];
     };
 
     game.swap_players = fn(i, j) {
@@ -433,6 +444,11 @@ export fn Game(server) {
     };
 
     game.start_game = fn() {
+        if (self.start_watchdog_timer != null && self.server != null) {
+            self.server.cancel(self.start_watchdog_timer);
+            self.start_watchdog_timer = null;
+        }
+        self.pending_start = false;
         if (self.game_started) { return; }
         self.game_started = true;
         send_event("isStarted", 1);
@@ -517,6 +533,11 @@ export fn Game(server) {
     };
 
     game.end_game = fn(connection, packet) {
+        if (self.start_watchdog_timer != null && self.server != null) {
+            self.server.cancel(self.start_watchdog_timer);
+            self.start_watchdog_timer = null;
+        }
+        self.pending_start = false;
         if (!self.game_started) { return; }
         self.game_started = false;
         self.deadline_ms = 0;
@@ -625,7 +646,8 @@ export fn Game(server) {
     //   even        team play halves the roster and the CLIENT rounds nowhere, so an odd count is
     //               a silently mismatched team rather than an error
     game.set_num_players = fn(players) {
-        let want = players;
+        let want = as_int(players);
+        if (want == null) { return self.num_players; }
         if (want > self.num_bases) { want = self.num_bases; }
         if (want < 2) { want = 2; }
         want = want - (want % 2);
@@ -670,7 +692,7 @@ export fn Game(server) {
 
     game.set_tier_options = fn(option) { self.tier_options = option; };
 
-    game.toggle_deck_card = fn(i, enabled) { self.deck.cards[i] = enabled; };
+    game.toggle_deck_card = fn(i, enabled) { self.deck.toggle_card(i, enabled); };
 
     // How many seats actually take turns: the ROSTER, not the map. A four-base lobby
     // resized to a duel rotates over two players, exactly as every client does (they bake
