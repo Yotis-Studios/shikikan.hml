@@ -37,6 +37,7 @@
 
 import { Packet } from "Yotis-Studios/gn.hml";
 import * as id from "./id.hml";
+import { as_int } from "./game.hml";
 import { send_event, command_channel } from "../lib/lobby.hml";
 import { verify_player_token, restricted } from "../lib/identity.hml";
 import { getenv } from "@stdlib/env";
@@ -147,8 +148,9 @@ export fn Platform(server, game, cm, opts) {
                 let i = 0;
                 while (i < self.pending.length) {
                     let e = self.pending[i];
-                    if (e.connection?.admitted == true) {
-                        // admitted: no longer waiting
+                    let closed = e.connection?._closing == true || e.connection?.ws?.closed == true;
+                    if (e.connection?.admitted == true || closed) {
+                        // admitted or already closed: no longer waiting
                     } else if (e.connection?.parked == true && now - e.at < self.auth_timeout_ms + TICKET_WAIT_MS) {
                         // signed in, its ticket waiting for its reservation: the parked list decides
                         kept.push(e);
@@ -166,7 +168,8 @@ export fn Platform(server, game, cm, opts) {
                 let q = 0;
                 while (q < parked.length) {
                     let e = parked[q];
-                    if (e.connection?.sub == null) {
+                    let closed = e.connection?._closing == true || e.connection?.ws?.closed == true;
+                    if (e.connection?.sub == null && !closed) {
                         if (now >= e.until) { cm.session.kick(e.connection, "Use Quick Play to join this match."); }
                         else { self.authenticate(e.connection, e.token, e.ticket, e.until); }
                     }
@@ -297,6 +300,9 @@ export fn Platform(server, game, cm, opts) {
         // (the tick tries it again) before it is refused.
         authenticate: fn(connection, token, ticket, parked_until?: null) {
             if (connection?.sub != null) { return; }
+            // A connection already waiting for its reservation cannot enqueue duplicate
+            // parked retries by spamming GBE_AUTH packets (each retry runs Ed25519).
+            if (parked_until == null && connection?.parked == true) { return; }
             self.take_commands();
             // NO KEY SET, NO IDENTITY. A router without the account service (a player's own GameRouter,
             // listed in their servers.conf) gives this server no ROUTER_JWKS, so no token can be checked
@@ -534,11 +540,17 @@ export fn Platform(server, game, cm, opts) {
             let w = 0;
             while (w < self.filter.length) {
                 let word = self.filter[w];
-                let at = lower.find(word);
-                while (at >= 0) {
-                    out = out.slice(0, at) + "*".repeat(word.length) + out.slice(at + word.length, out.length);
-                    lower = lower.slice(0, at) + "*".repeat(word.length) + lower.slice(at + word.length, lower.length);
-                    at = lower.find(word);
+                if (word.length > 0) {
+                    let pos = 0;
+                    while (pos + word.length <= lower.length) {
+                        let rel = lower.slice(pos, lower.length).find(word);
+                        if (rel < 0) { break; }
+                        let at = pos + rel;
+                        let stars = "*".repeat(word.length);
+                        out = out.slice(0, at) + stars + out.slice(at + word.length, out.length);
+                        lower = lower.slice(0, at) + stars + lower.slice(at + word.length, lower.length);
+                        pos = at + word.length;
+                    }
                 }
                 w = w + 1;
             }
@@ -551,12 +563,10 @@ export fn Platform(server, game, cm, opts) {
             let count = 0;
             if (connection?.reports != null) { count = connection.reports; }
             if (count >= REPORTS_PER_CONNECTION) { return; }
-            if (typeof(target) == "string" || typeof(target) == "null" || typeof(target) == "bool") { return; }
-            // integer(): a float index throws (connection_manager's note on 6 / 2).
-            target = integer(target);
-            if (target < 0) { return; }
-            let pl = game.get_player(target);
-            if (pl == null || target == from_slot) { return; }
+            let target_slot = as_int(target);
+            if (target_slot == null || target_slot < 0) { return; }
+            let pl = game.get_player(target_slot);
+            if (pl == null || target_slot == from_slot) { return; }
             if (typeof(reason) != "string") { reason = ""; }
             connection.reports = count + 1;
             let lines = [];
@@ -578,7 +588,7 @@ export fn Platform(server, game, cm, opts) {
                 reporter_name: me_name,
                 reported: pl?.sub,
                 reported_name: pl.name,
-                slot: target,
+                slot: target_slot,
                 reason: reason.slice(0, 200),
                 lines: lines,
             });

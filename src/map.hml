@@ -48,6 +48,9 @@ export fn Map(compressed_data, game) {
 
     map.hash = sha1(decompressed);
     map.meta = parse(meta_str);
+    if (typeof(map.meta) != "object") {
+        throw "map metadata is not a JSON object";
+    }
 
     map.send_data_to_connection = fn(connection) {
         let tot_len = self.data.length;
@@ -127,12 +130,19 @@ export fn Map(compressed_data, game) {
                     if (cell.length > 0) {
                         let tile_str = cell;
                         let overlay = 0;
+                        let tile_v = 0;
+                        let cell_ok = true;
                         let halves = cell.split("/");
-                        if (halves.length == 2) {
-                            overlay = number(halves[0]);
-                            tile_str = halves[1];
+                        try {
+                            if (halves.length == 2) {
+                                overlay = number(halves[0]);
+                                tile_str = halves[1];
+                            }
+                            tile_v = number(tile_str);
+                        } catch (e) {
+                            cell_ok = false;
                         }
-                        let tile_v = number(tile_str);
+                        if (!cell_ok) { x = x + 1; continue; }
                         // A mirrored tile is written negative; the material is the same.
                         if (tile_v < 0) { tile_v = 0 - tile_v; }
                         if (overlay < 0) { overlay = 0 - overlay; }
@@ -189,8 +199,8 @@ export fn Map(compressed_data, game) {
     };
 
     map.spawn_coin = fn() {
-        let tx = randint(0, self.meta.map_w - 1);
-        let ty = randint(0, self.meta.map_h - 1);
+        let tx = 0;
+        let ty = 0;
         // Authored ground first, climate-random as a fallback, and the old uniform pick if the
         // parse produced nothing at all -- a coin in a lake beats a server that stops spawning
         // them. Each tier is strictly better than the one after it, so the order IS the rule.
@@ -200,6 +210,12 @@ export fn Map(compressed_data, game) {
             let pick = pool[randint(0, pool.length - 1)];
             tx = pick.x;
             ty = pick.y;
+        } else {
+            let mw = self.meta?.map_w;
+            let mh = self.meta?.map_h;
+            if (mw == null || mh == null || !(mw > 0) || !(mh > 0)) { return; }
+            tx = randint(0, integer(mw) - 1);
+            ty = randint(0, integer(mh) - 1);
         }
         self.coins.push({ x: tx, y: ty });
         let coin_packet = Packet(id.COIN_SPAWN);
@@ -209,8 +225,9 @@ export fn Map(compressed_data, game) {
     };
 
     map.get_num_bases = fn() {
-        if (self.meta.bases != null) {
-            return self.meta.bases.length;
+        let bases = self.meta?.bases;
+        if (typeof(bases) == "array") {
+            return bases.length;
         }
         return 4;
     };
@@ -230,9 +247,11 @@ export fn Map(compressed_data, game) {
     // a few hundred cells and a lobby lives for a whole match. Below the methods, per the rule
     // stated above.
     map.spawnable = map.build_spawnable(decompressed.slice(newline_idx + 1, decompressed.length));
-    print("Map " + map.meta.name + ": " + map.spawnable.authored.length + " authored and "
+    let log_w = map.meta?.map_w ?? 0;
+    let log_h = map.meta?.map_h ?? 0;
+    print("Map " + (map.meta?.name ?? "(unnamed)") + ": " + map.spawnable.authored.length + " authored and "
         + map.spawnable.clear.length + " clear tiles of "
-        + (map.meta.map_w * map.meta.map_h) + " can take a coin");
+        + (log_w * log_h) + " can take a coin");
 
     // Every client is told the hash so it can say whether it already has this map.
     let hash_packet = Packet(id.MAP_HASH);
@@ -252,8 +271,9 @@ export fn Map(compressed_data, game) {
     // four-base one seated four. 1v1 stays exempt: it fixes the roster itself.
     let num_bases = map.get_num_bases();
     game.num_bases = num_bases;
-    // A start pressed for the PREVIOUS map must not fire when this one's acks complete.
-    game.pending_start = false;
+    // A start pressed for the PREVIOUS map must not fire when this one's acks complete,
+    // and its start watchdog timer must be cancelled so it cannot fire on the new map.
+    game.cancel_pending_start();
     // NO 1v1 EXEMPTION ANY MORE. It used to read `if (!game.onevone)`, because
     // set_one_v_one had pinned num_players to 2 and this would have overwritten it -- "1v1
     // stays exempt: it fixes the roster itself", as the note above said.

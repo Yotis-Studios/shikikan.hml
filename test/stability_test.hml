@@ -2,10 +2,16 @@
 
 import { MockServer, MockConnection } from "./mock.hml";
 import { Game } from "../src/game.hml";
+import { Map } from "../src/map.hml";
 import { ConnectionManager } from "../src/connection_manager.hml";
 import { PacketHandler } from "../src/packet_handler.hml";
+import { Platform } from "../src/platform.hml";
+import { Realtime } from "../lib/realtime.hml";
+import { verify_player_token, restricted } from "../lib/identity.hml";
 import { ChunkedUpload } from "../src/chunked.hml";
 import * as id from "../src/id.hml";
+import * as fx from "./fixtures.hml";
+import { deflate_compress } from "@stdlib/compression";
 import { time_ms } from "@stdlib/time";
 
 let passed = 0;
@@ -212,6 +218,167 @@ print("untrusted packet hardening:");
     // Moving seat 1 to spectator must allocate slot 6 without throwing OOB.
     l.cm.set_player_as_spectator(1);
     check(l.cm.connections[6] == conns[1], "set_player_as_spectator allocates slot past g.players.length cleanly");
+    l.cm.session.close();
+}
+
+print("platform, realtime, 1v1, identity, and upload hardening:");
+
+// 8. Platform filter clean(), report(), parked auth dedup, and closed cleanup
+{
+    let l = make_lobby();
+    let p = Platform(l.server, l.game, l.cm, { public: true, jwks: fx.JWKS, game: "toy" });
+
+    // Filter word containing '*' or empty string must not infinite-loop
+    p.filter = ["", "*", "***", "bad"];
+    check(p.clean("a*b *** bad!") == "a*b *** ***!", "Platform.clean terminates with '*' filter words and masks text");
+
+    // report() rejects buffer / NaN / negative targets cleanly
+    let c0 = MockConnection();
+    let c1 = MockConnection();
+    l.cm.add_connection(c0);
+    l.cm.add_connection(c1);
+    let raw = buffer(4);
+    let nan_val = 0.0 / 0.0;
+    p.report(c0, 0, raw, "spam");
+    p.report(c0, 0, nan_val, "spam");
+    p.report(c0, 0, -1, "spam");
+    check(c0?.reports == null, "Platform.report ignores buffer/NaN/negative target without throwing");
+
+    // Public auth with unknown ticket parks once; duplicate GBE_AUTH spam does not enqueue duplicates
+    let cand = MockConnection();
+    p.pending.push({ connection: cand, at: time_ms() });
+    p.authenticate(cand, fx.G1, "missing-ticket");
+    check(cand?.parked == true && p.parked.length == 1, "Platform.authenticate parks unknown ticket once");
+    p.authenticate(cand, fx.G1, "missing-ticket");
+    p.authenticate(cand, fx.G1, "missing-ticket");
+    check(p.parked.length == 1, "duplicate GBE_AUTH while parked does not duplicate parked entries");
+
+    // Closing the connection drops it from both pending and parked on tick()
+    cand._closing = true;
+    p.tick();
+    check(p.pending.length == 0 && p.parked.length == 0, "Platform.tick drops closed connections from pending and parked");
+    l.cm.session.close();
+}
+
+// 9. Realtime.intent() rejects negative slots and non-integer / out-of-range seq
+{
+    let l = make_lobby();
+    let applied = [];
+    let hooks = {
+        new_match: fn(seed, seats) { return { n: seats.length }; },
+        intent: fn(m, slot, values) { applied.push({ slot: slot, values: values }); },
+        step: fn(m) { },
+        snapshot: fn(m, slot) { return [0]; },
+        over: fn(m) { return false; },
+    };
+    let rt = Realtime(l.server, l.game, l.cm, hooks, {});
+    l.game.set_seats(2);
+    rt.start();
+
+    let raw = buffer(2);
+    rt.intent(-1, pkt(id.GBE_RT_INTENT, [1, 0, 99]));
+    rt.intent(0, pkt(id.GBE_RT_INTENT, ["abc", 0, 99]));
+    rt.intent(0, pkt(id.GBE_RT_INTENT, [raw, 0, 99]));
+    rt.intent(0, pkt(id.GBE_RT_INTENT, [1.5, 0, 99]));
+    rt.intent(0, pkt(id.GBE_RT_INTENT, [-1, 0, 99]));
+    rt.intent(0, pkt(id.GBE_RT_INTENT, [70000, 0, 99]));
+    check(rt.received[0] == -1 && rt.queue[0].length == 0, "Realtime.intent ignores malformed seq and negative slot");
+
+    rt.intent(0, pkt(id.GBE_RT_INTENT, [5, 0, 42]));
+    check(rt.received[0] == 5 && rt.queue[0].length == 1, "Realtime.intent still accepts valid u16 seq");
+    rt.stop();
+    l.cm.session.close();
+}
+
+// 10. 1v1 spectator disconnect must not wipe Commander 2; spectator is_cpu() must not recurse
+{
+    let l = make_lobby();
+    l.game.set_seats(4);
+    l.game.onevone = true;
+    l.game.spectators = true;
+
+    let cmd1 = MockConnection();
+    let cmd2 = MockConnection();
+    let spec = MockConnection();
+    l.game.init_player_connection(0, cmd1);
+    l.game.init_player_connection(2, cmd2);
+    l.game.init_player_connection(4, spec);
+
+    check(!l.game.get_player(4).is_cpu(), "1v1 spectator with connection is not reported as CPU");
+
+    l.game.destroy_player_connection(4);
+    check(l.game.get_player(4).connection == null, "spectator connection cleared on disconnect");
+    check(l.game.get_player(2).connection == cmd2, "1v1 spectator disconnect does not wipe Commander 2");
+    check(l.game.get_player(0).connection == cmd1, "1v1 spectator disconnect does not wipe Commander 1");
+    l.cm.session.close();
+}
+
+// 11. Corrupt MAP_UPLOAD / GAME_SAVE do not throw or wedge upload state; valid Map cancels watchdog & skips bad cells
+{
+    let l = make_lobby();
+    let host = MockConnection();
+    l.cm.add_connection(host);
+
+    // Corrupt MAP_UPLOAD (4 bytes of non-zlib garbage)
+    let junk = buffer(4);
+    junk[0] = 0xDE; junk[1] = 0xAD; junk[2] = 0xBE; junk[3] = 0xEF;
+    l.handler.handle_packet(host, pkt(id.MAP_UPLOAD, [4]));
+    l.handler.handle_packet(host, pkt(id.MAP_UPLOAD, [junk]));
+    check(l.game.map_data == null && l.game.map_bytes == 0, "corrupt MAP_UPLOAD clears map_data/map_bytes without throwing");
+
+    // Corrupt GAME_SAVE
+    l.handler.handle_packet(host, pkt(id.GAME_SAVE, [4]));
+    l.handler.handle_packet(host, pkt(id.GAME_SAVE, [junk]));
+    check(l.game.game_data == null && l.game.game_bytes == 0, "corrupt GAME_SAVE clears game_data/game_bytes without throwing");
+
+    // Valid compressed map with non-numeric cell & active start watchdog
+    l.game.pending_start = true;
+    l.game.start_watchdog_timer = l.server.every(10000, fn(periods, srv) { });
+    let timers_before = l.server.timers.length;
+    let map_text = "{\"map_w\":2,\"map_h\":2,\"name\":\"t\"}\n0,bad\n1/notnum,0\n";
+    let map_buf = deflate_compress(map_text);
+    let loaded = Map(map_buf, l.game);
+    check(!l.game.pending_start && l.game.start_watchdog_timer == null && l.server.timers.length == timers_before - 1,
+        "loading new Map cancels stale start_watchdog_timer");
+    check(loaded.spawnable != null, "Map.build_spawnable skips non-numeric cells without throwing");
+
+    // Map with 0x0 dimensions does not throw in spawn_coin()
+    let empty_map_buf = deflate_compress("{\"map_w\":0,\"map_h\":0,\"name\":\"empty\"}\n\n");
+    let empty_map = Map(empty_map_buf, l.game);
+    empty_map.spawn_coin();
+    check(empty_map.coins.length == 0, "Map.spawn_coin is a safe no-op on 0x0 map");
+    l.cm.session.close();
+}
+
+// 12. Identity token length cap / shape guards, and Game timer_s / swap_players / switch_host / colors
+{
+    let huge = "a".repeat(5000);
+    check(verify_player_token(huge, fx.JWKS, 1800000000) == null, "verify_player_token rejects >4096-byte token");
+    check(verify_player_token(fx.G1, { keys: "not-an-array" }, 1800000000) == null, "verify_player_token rejects non-array jwks.keys");
+    check(!restricted({ restrict: "chat" }, "chat", "toy"), "restricted() returns false for non-array restrict claim");
+
+    let l = make_lobby();
+    let host = MockConnection();
+    l.cm.add_connection(host);
+    let raw = buffer(2);
+    let nan_val = 0.0 / 0.0;
+    let inf_val = 1.0 / 0.0;
+
+    l.game.game_timer = raw;
+    check(l.game.timer_s() == -1, "game.timer_s rejects buffer");
+    l.handler.handle_packet(host, pkt(id.PLAYER_SYNC, []));
+    l.game.game_timer = nan_val;
+    check(l.game.timer_s() == -1, "game.timer_s rejects NaN");
+    l.game.game_timer = inf_val;
+    check(l.game.timer_s() == -1, "game.timer_s rejects Infinity");
+    l.game.game_timer = 60;
+    check(l.game.timer_s() == 60, "game.timer_s accepts valid positive timer");
+
+    l.game.swap_players(-1, 99);
+    l.game.switch_host(99);
+    l.game.players[0].color = raw;
+    l.game.assign_player_colors();
+    check(l.game.players[0].color != null, "assign_player_colors handles buffer color safely and assigns a valid color");
     l.cm.session.close();
 }
 

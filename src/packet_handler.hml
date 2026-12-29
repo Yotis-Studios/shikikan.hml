@@ -527,36 +527,46 @@ export fn PacketHandler(connection_manager) {
                     } else {
                         let part = packet.get(0);
                         if (g.game_data.add(part)) {
-                            let save_data = SaveData(g.game_data.buf);
-                            save_data.inflate(fn(data) {
-                                // A 1.15 match's turn is the action log's: only an applied `end` moves it,
-                                // here as on every client. A snapshot is a picture of the board at the
-                                // host's seq, and a host one step behind (an `end` waiting on a shot's
-                                // dice when a rejoin's `end` is sequenced) sent a turn the server had
-                                // already left -- rewinding g.turn, after which every intent was refused
-                                // as stale for the rest of the match. Nor does a join restart the clock.
-                                // Before the log (no actions_on) the snapshot still carries the turn.
-                                if (!g.actions_on) {
-                                    g.turn = data.turnNumber;
-                                    g.cur_player = data.curPlayer;
-                                }
-                                let pi = 0;
-                                while (pi < g.players.length) {
-                                    let player = g.players[pi];
-                                    if (player != null) {
-                                        player.ready = false;
-                                        let conn = player.connection;
-                                        if (conn != null) {
-                                            save_data.send_data_to_connection(conn);
-                                        }
+                            // Clear upload state BEFORE inflating so a corrupt save never
+                            // leaves g.game_data stuck non-null and wedges future syncs.
+                            let raw_save = g.game_data.buf;
+                            g.game_data = null;
+                            g.game_bytes = 0;
+                            let save_data = SaveData(raw_save);
+                            try {
+                                save_data.inflate(fn(data) {
+                                    if (typeof(data) != "object") {
+                                        throw "save data is not a JSON object";
                                     }
-                                    pi = pi + 1;
-                                }
-                                // Both, so the NEXT sync reads its first packet as a length.
-                                // See game.decode_map for the same pair on the map side.
-                                g.game_data = null;
-                                g.game_bytes = 0;
-                            });
+                                    // A 1.15 match's turn is the action log's: only an applied `end` moves it,
+                                    // here as on every client. A snapshot is a picture of the board at the
+                                    // host's seq, and a host one step behind (an `end` waiting on a shot's
+                                    // dice when a rejoin's `end` is sequenced) sent a turn the server had
+                                    // already left -- rewinding g.turn, after which every intent was refused
+                                    // as stale for the rest of the match. Nor does a join restart the clock.
+                                    // Before the log (no actions_on) the snapshot still carries the turn.
+                                    if (!g.actions_on) {
+                                        let tn = as_int(data?.turnNumber);
+                                        let cp = as_int(data?.curPlayer);
+                                        if (tn != null) { g.turn = tn; }
+                                        if (cp != null) { g.cur_player = cp; }
+                                    }
+                                    let pi = 0;
+                                    while (pi < g.players.length) {
+                                        let player = g.players[pi];
+                                        if (player != null) {
+                                            player.ready = false;
+                                            let conn = player.connection;
+                                            if (conn != null) {
+                                                save_data.send_data_to_connection(conn);
+                                            }
+                                        }
+                                        pi = pi + 1;
+                                    }
+                                });
+                            } catch (e) {
+                                print("Failed to decode save data: " + e);
+                            }
                         }
                     }
                 }
@@ -594,11 +604,7 @@ export fn PacketHandler(connection_manager) {
                 connection.map_ack = packet.get(0);
                 print("MAP_ACK from " + i + " hash=" + packet.get(0));
                 if (g.pending_start && cm.all_map_acked()) {
-                    g.pending_start = false;
-                    if (g.start_watchdog_timer != null) {
-                        self.server.cancel(g.start_watchdog_timer);
-                        g.start_watchdog_timer = null;
-                    }
+                    g.cancel_pending_start();
                     g.start_game();
                 }
 
@@ -706,7 +712,8 @@ export fn PacketHandler(connection_manager) {
                 }
 
             } else if (packet.net_id == id.PLAYER_SYNC) {
-                if (g.game_timer > 0 && is_cur_turn) {
+                let timer_sec = g.timer_s();
+                if (timer_sec > 0 && is_cur_turn) {
                     let epoch_seconds = time_ms() / 1000;
                     let sync_packet = Packet(id.PLAYER_SYNC);
                     sync_packet.add(epoch_seconds);
@@ -714,7 +721,7 @@ export fn PacketHandler(connection_manager) {
                     if (g.actions_on && g.game_started && g.deadline_ms > 0) {
                         sync_packet.add(g.deadline_ms / 1000);
                     } else {
-                        sync_packet.add(epoch_seconds + g.game_timer);
+                        sync_packet.add(epoch_seconds + timer_sec);
                     }
                     self.server.broadcast(sync_packet);
                 }

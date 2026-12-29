@@ -73,6 +73,7 @@
 
 import { Packet } from "Yotis-Studios/gn.hml";
 import * as id from "../src/id.hml";
+import { as_int } from "../src/game.hml";
 import { roundi } from "@stdlib/math";
 import { stringify } from "@stdlib/json";
 import { now } from "@stdlib/datetime";
@@ -223,9 +224,9 @@ export fn Realtime(server, game, cm, hooks, opts) {
         },
 
         intent: fn(slot, packet) {
-            if (!self.running || slot == null || slot >= self.seats) { return; }
-            let seq = packet.get(0);
-            if (seq == null || !seq_newer(seq, self.received[slot])) { return; }
+            if (!self.running || slot == null || slot < 0 || slot >= self.seats) { return; }
+            let seq = as_int(packet.get(0));
+            if (seq == null || seq < 0 || seq > 65535 || !seq_newer(seq, self.received[slot])) { return; }
             self.received[slot] = seq;
             let values = [];
             let i = 2;
@@ -338,8 +339,11 @@ export fn Realtime(server, game, cm, hooks, opts) {
             try {
                 if (self.hooks?.summary != null) { rec.summary = self.hooks.summary(self.state); }
                 let f = open(self.match_log, "a");
-                f.write(stringify(rec) + "\n");
-                f.close();
+                try {
+                    f.write(stringify(rec) + "\n");
+                } finally {
+                    f.close();
+                }
                 print("realtime: match logged to " + self.match_log + " (" + outcome + ")");
             } catch (e) {
                 print("realtime: could not log the match to " + self.match_log + ": " + e);
