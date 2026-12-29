@@ -1,0 +1,222 @@
+// stability_test.hml — Session watchdogs on Server.every() and untrusted packet hardening
+
+import { MockServer, MockConnection } from "./mock.hml";
+import { Game } from "../src/game.hml";
+import { ConnectionManager } from "../src/connection_manager.hml";
+import { PacketHandler } from "../src/packet_handler.hml";
+import { ChunkedUpload } from "../src/chunked.hml";
+import * as id from "../src/id.hml";
+import { time_ms } from "@stdlib/time";
+
+let passed = 0;
+let failed = 0;
+
+fn check(cond, name) {
+    if (cond) {
+        print("  pass: " + name);
+        passed = passed + 1;
+    } else {
+        print("  FAIL: " + name);
+        failed = failed + 1;
+    }
+}
+
+fn pkt(net_id, values) {
+    return {
+        net_id: net_id,
+        data: values,
+        get: fn(n) {
+            if (n < 0 || n >= self.data.length) { return null; }
+            return self.data[n];
+        },
+        add: fn(v) { self.data.push(v); },
+    };
+}
+
+fn make_lobby() {
+    let server = MockServer();
+    let game = Game(server);
+    game.requires_map = false;
+    let cm = ConnectionManager(server, game);
+    let exits = [];
+    cm.exit_fn = fn(code) { exits.push(code); };
+    let handler = PacketHandler(cm);
+    return { server: server, game: game, cm: cm, handler: handler, exits: exits };
+}
+
+print("session watchdogs via Server.every():");
+
+// 1. Host connect timeout fires once at 60s when nobody joins
+{
+    let l = make_lobby();
+    check(l.server.timers.length == 1, "Session registers one Server.every() timer");
+    l.server.advance(55000);
+    check(l.exits.length == 0, "host_timeout does not fire before 60s");
+    l.server.advance(5000);
+    check(l.exits.length == 1 && l.exits[0] == 1, "host_timeout fires with code 1 at 60s");
+    check(l.server.timers.length == 0, "session.close() cancels its Server.every() timer");
+}
+
+// 2. Host migrating before 60s does not trigger host_timeout
+{
+    let l = make_lobby();
+    let c0 = MockConnection();
+    let c1 = MockConnection();
+    l.cm.add_connection(c0);
+    l.cm.add_connection(c1);
+    l.cm.remove_connection(c0); // host migrates to slot 1
+    check(l.game.host == 1, "host migrated to slot 1");
+    l.server.advance(65000);
+    check(l.exits.length == 0, "migrated host is not killed by host_timeout");
+    l.cm.session.close();
+}
+
+// 3. Stale heartbeat is reaped on the event-loop tick
+{
+    let l = make_lobby();
+    let c0 = MockConnection();
+    let c1 = MockConnection();
+    l.cm.add_connection(c0);
+    l.cm.add_connection(c1);
+    // Age slot 1's heartbeat past HEARTBEAT_TIMEOUT (60s)
+    l.cm.session.heartbeats[1] = time_ms() - 65000;
+    l.server.advance(5000);
+    check(l.cm.connections[1] == null, "silent slot 1 is removed on watchdog tick");
+    check(l.cm.connections[0] == c0, "active slot 0 remains connected");
+    l.cm.session.close();
+}
+
+// 4. Max lifetime (24h) fires with code 24
+{
+    let l = make_lobby();
+    let c0 = MockConnection();
+    l.cm.add_connection(c0);
+    // Keep slot 0 alive and advance 24h in one step
+    l.server.advance(86400000);
+    check(l.exits.length == 1 && l.exits[0] == 24, "max_lifetime fires with code 24");
+}
+
+print("untrusted packet hardening:");
+
+// 5. DECK_* gated on is_host and bounded against OOM / truncation
+{
+    let l = make_lobby();
+    let host = MockConnection();
+    let guest = MockConnection();
+    l.cm.add_connection(host);
+    l.cm.add_connection(guest);
+
+    // Non-host cannot mutate deck values
+    l.handler.handle_packet(guest, pkt(id.DECK_COST, [0, 99]));
+    check(l.game.deck.values[0] == null, "non-host DECK_COST is ignored");
+
+    // Host with out-of-range / malformed cardi does not OOM or throw
+    let before_len = l.game.deck.values.length;
+    l.handler.handle_packet(host, pkt(id.DECK_COST, [10000000, 1]));
+    l.handler.handle_packet(host, pkt(id.DECK_TIER, [-5, 1]));
+    l.handler.handle_packet(host, pkt(id.DECK_WEIGHT, ["bad", 1]));
+    l.handler.handle_packet(host, pkt(id.DECK_COST, [1.5, 1]));
+    check(l.game.deck.values.length == before_len, "host DECK_* rejects huge/negative/non-int cardi");
+
+    // Truncated DECK_VALUES (not a multiple of 4) does not throw
+    l.handler.handle_packet(host, pkt(id.DECK_VALUES, [0, 10, 2, 5, 1, 20]));
+    check(l.game.deck.values[0] != null && l.game.deck.values[0].cost == 5, "DECK_VALUES applies complete 4-tuples");
+    check(l.game.deck.values[1] == null, "DECK_VALUES ignores incomplete trailing tuple");
+
+    // Valid host DECK_COST works
+    l.handler.handle_packet(host, pkt(id.DECK_COST, [2, 7]));
+    check(l.game.deck.values[2] != null && l.game.deck.values[2].cost == 7, "valid host DECK_COST updates deck");
+
+    // GAME_DECK out-of-bounds single card & >35 card array do not throw
+    l.handler.handle_packet(host, pkt(id.GAME_DECK, [999, 0]));
+    l.handler.handle_packet(host, pkt(id.GAME_DECK, [-1, 0]));
+    let big_deck = [];
+    let k = 0;
+    while (k < 50) { big_deck.push(0); k = k + 1; }
+    l.handler.handle_packet(host, pkt(id.GAME_DECK, big_deck));
+    check(l.game.deck.cards.length == 35 && l.game.deck.cards[0] == 0, "GAME_DECK caps at deck length");
+    l.cm.session.close();
+}
+
+// 6. Null map, unseated packets, and non-integer slot indices do not throw
+{
+    let l = make_lobby();
+    let host = MockConnection();
+    let guest = MockConnection();
+    let unseated = MockConnection();
+    l.cm.add_connection(host);
+    l.cm.add_connection(guest);
+
+    // MAP_DOWNLOAD & COIN_GET with g.map == null
+    l.handler.handle_packet(guest, pkt(id.MAP_DOWNLOAD, []));
+    l.handler.handle_packet(guest, pkt(id.COIN_GET, [1, 2]));
+    check(true, "MAP_DOWNLOAD and COIN_GET with null map do not throw");
+
+    // Unseated connection sending PLAYER_ADD, PLAYER_SPECTATE, CLIENT_UID, PLAYER_SWAP
+    l.handler.handle_packet(unseated, pkt(id.PLAYER_ADD, [0, 0, 0, 1]));
+    l.handler.handle_packet(unseated, pkt(id.PLAYER_SPECTATE, []));
+    l.handler.handle_packet(unseated, pkt(id.PLAYER_SWAP, [0]));
+    check(true, "unseated PLAYER_ADD / PLAYER_SPECTATE / PLAYER_SWAP do not throw");
+
+    // Non-integer / float / buffer / null slot indices
+    let raw = buffer(4);
+    l.handler.handle_packet(host, pkt(id.PLAYER_KICK, ["bad"]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_KICK, [1.5]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_KICK, [raw]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_SWAP, ["bad"]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_SWAP, [1.5]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_CUSTOM, ["bad", 1, 2, 3, 4]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_HAT, [raw, 1]));
+    l.handler.handle_packet(host, pkt(id.CPU_CHAR, ["bad", 1]));
+    l.handler.handle_packet(host, pkt(id.CPU_CHAR, [null, 1]));
+    check(l.cm.connections[1] == guest, "malformed slot packets do not throw or kick guest");
+
+    // Chat with non-string payload
+    l.handler.handle_packet(guest, pkt(id.MESSAGE, [12345]));
+    l.handler.handle_packet(guest, pkt(id.PLAYER_CHAT, [0, 12345]));
+    check(true, "non-string MESSAGE and PLAYER_CHAT do not throw");
+
+    // PLAYER_CARD op 3 null/string draw_slot and op 2 huge/string roll count
+    l.game.onevone = true;
+    l.handler.handle_packet(host, pkt(id.PLAYER_CARD, [3, null]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_CARD, [3, "bad"]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_CARD, [2, 0, 10000000]));
+    l.handler.handle_packet(host, pkt(id.PLAYER_CARD, [2, 0, "bad"]));
+    check(true, "malformed PLAYER_CARD op 2 and op 3 do not hang or throw");
+
+    // ChunkedUpload non-integer total & non-buffer chunk
+    check(ChunkedUpload("bad") == null, "ChunkedUpload rejects non-integer total");
+    check(ChunkedUpload(raw) == null, "ChunkedUpload rejects buffer total");
+    let up = ChunkedUpload(10);
+    check(up != null && !up.add("not a buffer") && !up.add(42), "ChunkedUpload.add rejects non-buffer chunks");
+    l.handler.handle_packet(host, pkt(id.MAP_UPLOAD, ["not an int"]));
+    check(l.exits.length == 1 && l.exits[0] == 0, "MAP_UPLOAD with non-integer length kills lobby cleanly without throw");
+    l.cm.session.close();
+}
+
+// 7. set_player_as_spectator grows past g.players.length without OOB
+{
+    let l = make_lobby();
+    l.game.set_seats(4);
+    l.game.spectators = true;
+    // Fill all 4 player seats + fill existing spectator slots up to g.players.length
+    let conns = [];
+    let k = 0;
+    while (k < 6) {
+        let c = MockConnection();
+        l.cm.add_connection(c);
+        conns.push(c);
+        k = k + 1;
+    }
+    // Now g.players.length == 6 and slots 4, 5 are occupied spectators.
+    // Moving seat 1 to spectator must allocate slot 6 without throwing OOB.
+    l.cm.set_player_as_spectator(1);
+    check(l.cm.connections[6] == conns[1], "set_player_as_spectator allocates slot past g.players.length cleanly");
+    l.cm.session.close();
+}
+
+print("");
+print("========================================");
+print("Stability Tests: " + passed + " passed, " + failed + " failed");
+print("========================================");
+assert(failed == 0, "All stability tests should pass");

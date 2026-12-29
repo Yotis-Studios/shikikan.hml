@@ -7,9 +7,59 @@ export fn MockServer() {
         broadcasts: [],
         closed: false,
         _connections: [],
+        timers: [],
+        _next_timer_id: 0,
+        _now_ms: 0,
 
         broadcast: fn(packet, exclude?: null) {
             self.broadcasts.push(packet);
+        },
+
+        every: fn(ms, callback) {
+            if (ms <= 0) { throw "every(): ms must be positive, got " + ms; }
+            let t = {
+                id: self._next_timer_id,
+                ms: ms,
+                callback: callback,
+                next_at: self._now_ms + ms,
+                cancelled: false,
+            };
+            self._next_timer_id = self._next_timer_id + 1;
+            self.timers.push(t);
+            return t.id;
+        },
+
+        cancel: fn(timer_id) {
+            let i = 0;
+            while (i < self.timers.length) {
+                if (self.timers[i].id == timer_id) {
+                    self.timers[i].cancelled = true;
+                    self.timers.remove(i);
+                    return true;
+                }
+                i = i + 1;
+            }
+            return false;
+        },
+
+        advance: fn(ms) {
+            self._now_ms = self._now_ms + ms;
+            let snap = [];
+            let i = 0;
+            while (i < self.timers.length) {
+                snap.push(self.timers[i]);
+                i = i + 1;
+            }
+            i = 0;
+            while (i < snap.length) {
+                let t = snap[i];
+                if (!t.cancelled && self._now_ms >= t.next_at) {
+                    let periods = integer((self._now_ms - t.next_at) / t.ms) + 1;
+                    t.next_at = t.next_at + periods * t.ms;
+                    t.callback(periods, self);
+                }
+                i = i + 1;
+            }
         },
 
         get_last_packet: fn() {

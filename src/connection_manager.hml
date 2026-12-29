@@ -5,7 +5,7 @@ import * as id from "./id.hml";
 import { Session } from "../lib/session.hml";
 import { send_event } from "../lib/lobby.hml";
 import { SaveData } from "./save_data.hml";
-import { sleep } from "@stdlib/time";
+import { as_int } from "./game.hml";
 import { exit } from "@stdlib/process";
 import { raise, SIGTERM } from "@stdlib/signal";
 
@@ -454,16 +454,22 @@ export fn ConnectionManager(server, game) {
         },
 
         swap_connections: fn(i, j, broadcast) {
+            let si = as_int(i);
+            let sj = as_int(j);
+            if (si == null || sj == null || si < 0 || sj < 0) { return; }
+            while (self.connections.length <= si || self.connections.length <= sj) {
+                self.connections.push(null);
+            }
             if (broadcast) {
                 let swap_packet = Packet(id.PLAYER_SWAP);
-                swap_packet.add(i);
-                swap_packet.add(j);
+                swap_packet.add(si);
+                swap_packet.add(sj);
                 self.server.broadcast(swap_packet);
             }
-            let temp = self.connections[i];
-            self.connections[i] = self.connections[j];
-            self.connections[j] = temp;
-            self.game.swap_players(i, j);
+            let temp = self.connections[si];
+            self.connections[si] = self.connections[sj];
+            self.connections[sj] = temp;
+            self.game.swap_players(si, sj);
 
             let pl_packet = Packet(id.PLAYER_LIST);
             self.game.add_players_to_packet(pl_packet, true);
@@ -595,13 +601,16 @@ export fn ConnectionManager(server, game) {
         },
 
         set_player_as_spectator: fn(i) {
+            let slot_i = as_int(i);
+            if (slot_i == null || slot_i < 0 || slot_i >= self.connections.length) { return; }
             let g = self.game;
+            if (g.get_player(slot_i) == null) { return; }
             let slot = g.num_bases;
             let n = g.players.length;
             let spec_id = slot;
             let j = slot;
             while (j <= n) {
-                let player = g.players[j];
+                let player = g.get_player(j);
                 if (player == null) {
                     g.init_new_player(j);
                     spec_id = j;
@@ -612,29 +621,22 @@ export fn ConnectionManager(server, game) {
                 }
                 j = j + 1;
             }
-            self.swap_connections(i, spec_id, true);
+            self.swap_connections(slot_i, spec_id, true);
         },
     };
 
-    // Start session timers
+    // Start session timers (driven on the server event loop via Server.every())
     cm.session.start_timers(game.host, fn(reason) {
         if (reason == "host_timeout") {
-            // ONLY BEFORE THE MATCH STARTS. This watchdog means "nobody ever turned up to the
-            // lobby they asked for". Once a game is running, an empty host slot means the host
-            // LEFT -- which is a migration, handled by remove_connection, and emphatically not a
-            // reason to end everyone else's match.
-            //
-            // Without this guard, killing the host killed the whole session: the survivors were
-            // disconnected mid-match and the server exited. Found by RW_NET_KILL=host, which is
-            // the first thing that ever pulled a host out of a live game.
-            //
-            // Why it fires late at all: the task sleeps HOST_CONNECT_TIMEOUT once and then
-            // checks. Its continuation is not guaranteed to run the instant the sleep expires --
-            // it runs when the event loop next gets to it, and in a quiet match that turned out
-            // to be the moment the host's socket closed. So the check ran with exactly the state
-            // that makes it fire, an hour of match-time after it was relevant.
+            // ONLY BEFORE THE MATCH STARTS, AND ONLY IF NO CURRENT HOST IS CONNECTED.
+            // This watchdog means "nobody ever turned up to the lobby they asked for".
+            // Once a game is running, or if the host already migrated to another slot,
+            // an empty original host slot is not a reason to kill the lobby.
             if (game.game_started) {
                 print("Ignoring host_timeout: the match has started, this is a migration");
+                return;
+            }
+            if (game.host >= 0 && game.host < cm.connections.length && cm.connections[game.host] != null) {
                 return;
             }
             cm.kill_server(1);
@@ -642,20 +644,15 @@ export fn ConnectionManager(server, game) {
             cm.kill_server(24);
         } else {
             // Heartbeat timeout — parse slot from "heartbeat:N"
-            //
-            // `integer(number(...))`, because split() yields STRINGS and `connections["1"]` is
-            // not `connections[1]` -- and number() alone is not enough: it returns the f64 1.0,
-            // and indexing an array with a float throws "Index must be an integer". That throw
-            // landed in the heartbeat task and vanished, so a client that froze with its socket
-            // open was never dropped: it held its seat for the rest of the lobby's life. Found
-            // by Biplane Battle!'s silent-pilot test, the first that let a heartbeat expire.
             let parts = reason.split(":");
             if (parts.length == 2 && parts[0] == "heartbeat") {
                 let slot = integer(number(parts[1]));
-                print("Heartbeat timeout on slot " + slot);
-                let conn = cm.connections[slot];
-                if (conn != null) {
-                    cm.remove_connection(conn);
+                if (slot >= 0 && slot < cm.connections.length) {
+                    print("Heartbeat timeout on slot " + slot);
+                    let conn = cm.connections[slot];
+                    if (conn != null) {
+                        cm.remove_connection(conn);
+                    }
                 }
             }
         }
